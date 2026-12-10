@@ -34,3 +34,7 @@ Data and preparation:
 
 - [Original human MERFISH MTG data](https://drive.google.com/drive/folders/1jeAZge-0wJ1gkHEKC4P6PIalumn2A68p?usp=sharing)
 - [MTG input preparation](https://github.com/ZzzsHuqiaAao/NicheEnergy_reproducibility/blob/main/benchmarking/MTG.ipynb) (`input.h5ad` and `obs.csv.gz`)
+
+## Contact
+
+Please do not hesitate to [contact us](https://github.com/ZzzsHuqiaAao/NicheEnergy/issues) if we can be of any assistance.
