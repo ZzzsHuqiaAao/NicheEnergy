@@ -37,4 +37,4 @@ Data and preparation:
 
 ## Contact
 
-Please do not hesitate to [contact us](https://github.com/ZzzsHuqiaAao/NicheEnergy/issues) if we can be of any assistance.
+Please feel free to [contact us](https://github.com/ZzzsHuqiaAao/NicheEnergy/issues) if you have any questions or need assistance.
