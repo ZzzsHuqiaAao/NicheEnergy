@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import math
 import torch
-import scanpy as sc
 from sklearn.neighbors import kneighbors_graph
 from torch_geometric.utils import from_scipy_sparse_matrix
 from scipy.spatial import Delaunay
@@ -20,12 +19,6 @@ from tqdm import tqdm
 import torch.nn.functional as F
 from torch.nn.utils import clip_grad_value_
 from scipy.sparse import coo_matrix, csr_matrix
-from sklearn.linear_model import LinearRegression, RidgeCV
-from sklearn.metrics import r2_score
-from sklearn.ensemble import RandomForestRegressor
-from scipy.sparse import issparse
-from scipy.stats import f
-from statsmodels.stats.multitest import fdrcorrection
 
 
 from anndata import AnnData
@@ -350,6 +343,22 @@ class NicheEnergy(BaseModelClass):
                 return edge_index.flip(0).contiguous()
             return edge_index
 
+        def delaunay_edge_index(coords_array):
+            coords_np = np.asarray(coords_array)
+            order = np.lexsort((coords_np[:, 1], coords_np[:, 0]))
+            tri = Delaunay(coords_np[order])
+            undirected = set()
+            for triangle in tri.simplices:
+                for k_idx in range(3):
+                    u = int(order[triangle[k_idx]])
+                    v = int(order[triangle[(k_idx + 1) % 3]])
+                    if u != v:
+                        undirected.add((u, v) if u < v else (v, u))
+            directed = sorted([(u, v) for u, v in undirected] + [(v, u) for u, v in undirected])
+            if not directed:
+                return torch.empty((2, 0), dtype=torch.long)
+            return torch.tensor(directed, dtype=torch.long).t().contiguous()
+
         if batch_key is not None:
             j = 0
             batch_values = adata.obs[batch_key]
@@ -361,42 +370,21 @@ class NicheEnergy(BaseModelClass):
                     A = kneighbors_graph(adata_tmp.obsm[spatial_key],n_neighbors = n_neighbors)
                     edge_index_tmp, edge_weight = from_scipy_sparse_matrix(A)
                     edge_index_tmp = orient_knn_edges(edge_index_tmp)
-                    edge_index_tmp = label[edge_index_tmp]
-                    if j == 0:
-                        edge_index = edge_index_tmp
-                        j = 1
-                    else:
-                        edge_index = torch.cat((edge_index,edge_index_tmp),1)
-
                 else:
-                    tri = Delaunay(adata_tmp.obsm[spatial_key])
-                    triangles = tri.simplices
-                    edges = set()
-                    for triangle in triangles:
-                        for k_idx in range(3):
-                            edge = tuple(sorted((triangle[k_idx], triangle[(k_idx + 1) % 3])))
-                            edges.add(edge)
-                    edge_index_tmp = torch.tensor(list(edges), dtype=torch.long).t().contiguous()
-                    edge_index_tmp = label[edge_index_tmp]
-                    if j == 0:
-                        edge_index = edge_index_tmp
-                        j = 1
-                    else:
-                        edge_index = torch.cat((edge_index,edge_index_tmp),1)
+                    edge_index_tmp = delaunay_edge_index(adata_tmp.obsm[spatial_key])
+                edge_index_tmp = label[edge_index_tmp]
+                if j == 0:
+                    edge_index = edge_index_tmp
+                    j = 1
+                else:
+                    edge_index = torch.cat((edge_index,edge_index_tmp),1)
         else:
             if method == 'knn':
                 A = kneighbors_graph(adata.obsm[spatial_key],n_neighbors = n_neighbors)
                 edge_index, edge_weight = from_scipy_sparse_matrix(A)
                 edge_index = orient_knn_edges(edge_index)
             else:
-                tri = Delaunay(adata.obsm[spatial_key])
-                triangles = tri.simplices
-                edges = set()
-                for triangle in triangles:
-                    for i in range(3):
-                        edge = tuple(sorted((triangle[i], triangle[(i + 1) % 3])))
-                        edges.add(edge)
-                edge_index = torch.tensor(list(edges)).t().contiguous().type(torch.LongTensor)
+                edge_index = delaunay_edge_index(adata.obsm[spatial_key])
 
         return edge_index
 
@@ -435,9 +423,9 @@ class NicheEnergy(BaseModelClass):
 
         return edge_index, edge_distance
 
-    #--------------------------------------------------------------------------------------------
-    # Post-Training / Inference: get_latent_representation, get_attention, get_archetypes, get_se
-    #--------------------------------------------------------------------------------------------
+    #------------------------------------------------------------------------
+    # Post-Training / Inference: get_latent_representation, get_attention_dict
+    #------------------------------------------------------------------------
 
     @torch.no_grad()
     def get_latent_representation(
@@ -473,11 +461,12 @@ class NicheEnergy(BaseModelClass):
         np.ndarray
                 A numpy array with shape `(n_cells, n_latent)` (or `(len(indices), n_latent)`).
         """
-        available_representation_kinds = ["intrinsic", "interaction","output","all"]
-        assert representation_kind in available_representation_kinds, (
-            f"representation_kind = {representation_kind} is not one of"
-            f" {available_representation_kinds}"
-        )
+        available_representation_kinds = ["intrinsic", "interaction", "all"]
+        if representation_kind not in available_representation_kinds:
+            raise ValueError(
+                f"representation_kind = {representation_kind!r} is not one of "
+                f"{available_representation_kinds}"
+            )
         if batch_size is not None:
             raise ValueError(
                 "batch_size is not supported for full-graph spatial inference; "
@@ -505,9 +494,6 @@ class NicheEnergy(BaseModelClass):
         elif representation_kind == "interaction":
             latent_m = outputs["qgat_m"]
             latent_sample = outputs["z_gat"]
-        elif representation_kind == "output":
-            latent_m = self.module.gat_mean.lin_r(outputs["q_m"][:,-self.module.n_spatial:])
-            latent_sample = latent_m
         elif representation_kind == "all":
             latent_m = outputs["qall_m"]
             latent_sample = outputs["z_all"]
@@ -560,432 +546,7 @@ class NicheEnergy(BaseModelClass):
             else:
                 out[k] = v
         return out
-      
-    @torch.no_grad()
-    def get_gene_level_influence(
-        self,
-        edge_index,
-        batch_size_receivers: int = 256,
-    ):
-        """
-        Compute GITIII-like edge-level gene influence strength for NicheEnergy.
 
-        For each directed edge j -> i:
-            1. obtain full prediction x_hat_i = Decoder(z_i, s_i)
-            2. remove the edge contribution delta s_ij from s_i
-            3. recompute x_hat_i^(-j) = Decoder(z_i, s_i - delta s_ij)
-            4. define edge-level gene influence:
-                   I_ijg = x_hat_ig - x_hat_ig^(-j)
-            5. return edge-level abs strength:
-                   abs_strength_ij = mean_g |I_ijg|
-
-        Parameters
-        ----------
-        edge_index
-            Either edge_index tensor or (edge_index, edge_distance) tuple.
-        batch_size_receivers : int
-            Number of receiver cells processed at once.
-
-        Returns
-        -------
-        dict
-            {
-                "edge_index": np.ndarray, shape (2, E)
-                "edge_distance": np.ndarray, shape (E,)
-                "abs_strength": np.ndarray, shape (E,)
-            }
-        """
-        device = next(self.module.parameters()).device
-
-        # ----------------------------------------
-        # Prepare full dataset on device
-        # ----------------------------------------
-        data = AnnTorchDataset(self.adata_manager)
-        data = data[np.arange(data.get_data("X").shape[0])]
-        for key, value in data.items():
-            data[key] = torch.as_tensor(value, device=device)
-
-        # ----------------------------------------
-        # Run one full inference pass
-        # ----------------------------------------
-        outputs = self.module.inference(data, edge_index, eval_mode=True)
-
-        q_m = outputs["q_m"]               # (N, n_intrinsic)
-        qgat_m = outputs["qgat_m"]         # (N, n_spatial)
-        library = outputs["library"]       # (N, 1)
-        batch_index = outputs["batch_index"]
-        attention_dict = outputs["attention_dict"]
-
-        if attention_dict is None:
-            raise ValueError(
-                "attention_dict is None. Make sure return_attention=True "
-                "and spatial_encoder_type='xattn'."
-            )
-
-        edge_contrib_s = attention_dict["edge_contrib_s"]   # (E, n_spatial)
-
-        # ----------------------------------------
-        # Parse edge_index / edge_distance
-        # ----------------------------------------
-        if isinstance(edge_index, tuple):
-            edge_index_tensor, edge_distance = edge_index
-        else:
-            edge_index_tensor = edge_index
-            edge_distance = None
-
-        edge_index_tensor = edge_index_tensor.to(device)
-        if edge_distance is not None:
-            edge_distance = edge_distance.to(device)
-
-        receiver = edge_index_tensor[1]
-        n_edges = edge_index_tensor.shape[1]
-
-        # ----------------------------------------
-        # Full prediction x_hat
-        # ----------------------------------------
-        full_z_all = torch.cat((qgat_m, q_m), dim=1)
-        full_gen = self.module.generative(
-            {
-                "z": q_m,
-                "z_all": full_z_all,
-                "library": library,
-                "batch_index": batch_index,
-            }
-        )
-        full_px_rate = full_gen["px_rate"]   # (N, G)
-
-        # ----------------------------------------
-        # Group incoming edges by receiver
-        # ----------------------------------------
-        edge_order = torch.argsort(receiver)
-        receiver_sorted = receiver[edge_order]
-
-        unique_receivers, counts = torch.unique_consecutive(receiver_sorted, return_counts=True)
-        offsets = torch.cat(
-            [
-                torch.tensor([0], device=device),
-                torch.cumsum(counts, dim=0)
-            ]
-        )
-
-        abs_strength = torch.zeros(n_edges, device=device, dtype=full_px_rate.dtype)
-
-        # ----------------------------------------
-        # Process receivers in chunks
-        # ----------------------------------------
-        num_unique = unique_receivers.shape[0]
-
-        for start in range(0, num_unique, batch_size_receivers):
-            end = min(start + batch_size_receivers, num_unique)
-
-            edge_blocks = []
-            receiver_ids = []
-
-            for idx in range(start, end):
-                r = unique_receivers[idx]
-                s_idx = offsets[idx].item()
-                e_idx = offsets[idx + 1].item()
-                edge_ids = edge_order[s_idx:e_idx]   # global edge ids for this receiver
-
-                edge_blocks.append(edge_ids)
-                receiver_ids.append(r)
-
-            if len(edge_blocks) == 0:
-                continue
-
-            # Flatten all edges in this receiver chunk
-            edge_ids_chunk = torch.cat(edge_blocks, dim=0)          # (M,)
-            receiver_ids_chunk = torch.cat(
-                [
-                    torch.full((len(edge_ids),), r, device=device, dtype=torch.long)
-                    for edge_ids, r in zip(edge_blocks, receiver_ids)
-                ],
-                dim=0
-            )                                                      # (M,)
-
-            # Full states for corresponding receivers
-            z_chunk = q_m[receiver_ids_chunk]                      # (M, n_intrinsic)
-            s_chunk = qgat_m[receiver_ids_chunk]                   # (M, n_spatial)
-            lib_chunk = library[receiver_ids_chunk]                # (M, 1)
-            batch_chunk = batch_index[receiver_ids_chunk]          # (M, ...)
-
-            # Remove one edge contribution at a time
-            s_minus = s_chunk - edge_contrib_s[edge_ids_chunk]     # (M, n_spatial)
-
-            z_all_minus = torch.cat((s_minus, z_chunk), dim=1)     # (M, n_spatial + n_intrinsic)
-
-            gen_minus = self.module.generative(
-                {
-                    "z": z_chunk,
-                    "z_all": z_all_minus,
-                    "library": lib_chunk,
-                    "batch_index": batch_chunk,
-                }
-            )
-            px_minus = gen_minus["px_rate"]                        # (M, G)
-
-            px_full_chunk = full_px_rate[receiver_ids_chunk]       # (M, G)
-
-            delta = px_full_chunk - px_minus                       # (M, G)
-            abs_strength_chunk = delta.abs().mean(dim=1)           # (M,)
-
-            abs_strength[edge_ids_chunk] = abs_strength_chunk
-
-        out = {
-            "edge_index": edge_index_tensor.detach().cpu().numpy(),
-            "abs_strength": abs_strength.detach().cpu().numpy(),
-        }
-
-        if edge_distance is not None:
-            out["edge_distance"] = edge_distance.detach().cpu().numpy()
-        else:
-            out["edge_distance"] = None
-
-        return out
-    
-    
-    @torch.no_grad()
-    def get_archetypes(
-        self,
-        embedding,
-        noc=5,
-        delta=0.1,
-        conv_crit=0.00001,
-        maxiter=200,
-        verbose=False,
-    ) -> np.ndarray:
-        """
-        Calculate archetypal analysis for the input latent representation. A preliminary step for `get_se` function.
-
-        Parameters
-        ----------
-        embedding : np.ndarray
-               Input data matrix where each row represents a cell.
-        noc : int, default: 5
-                Number of archetypes to extract.
-        delta : float, default: 0.1
-                The relaxation parameter in PCHA algorithm.
-        conv_crit : float, default: 0.00001
-                Convergence criterion. Algorithm stops when the relative change in objective function is less than this.
-        maxiter : int, default: 200
-                Maximum number of iterations.
-        verbose : bool, default: False
-                Whether to print progress during optimization.
- 
-        Returns
-        -------
-        Tuple
-                Returns a tuple containing:
-                - Feature loading matrix (shape: (n_archetypes, latent_dim))
-                - Archetypal representation matrix (shape: (n_cells, n_archetypes))
-                - Explained variance ratio
-        """
-
-        from py_pcha import PCHA
-        XC, S, C, SSE, varexpl = PCHA(embedding.T, noc=noc, delta=delta,conv_crit=conv_crit, maxiter=maxiter, verbose=verbose)
-        
-        return XC.T, S, varexpl    
-    
-    @torch.no_grad()    
-    def get_se(
-        self,
-        edge_index: Optional[torch.Tensor] = None,
-        adata: Optional[AnnData] = None,
-        z_label: Optional[str] = 'nicheenergy_z',
-        s_label: Optional[str] = 'nicheenergy_s',
-        transformation = 'log1p',
-        batch_label = None,
-        num_arch = 5,
-        delta = 0.1,
-        maxiter = 200,
-        Kfold = 5,
-        eps = 0,
-        thres = 0.95,
-        positivity_filter = False,
-        cell_type_label = None,
-        obsm_label = None,
-        mode = 'individual',
-    ) -> np.ndarray:
-        """
-        Return the spatial effect for each cell in spatial omics data. Requires training the NicheEnergy model in priori.  
-
-        Parameters
-        ----------
-        edge_index : torch.Tensor
-                The object created by function "extract_edge_index".
-        adata : AnnData, optional
-                AnnData object with equivalent structure to initial AnnData. If `None`,
-                defaults to the AnnData object used to initialize the model.
-        z_label : str, optional
-                The key for intrinsic states z in adata.obsm. If adata is `None`, 
-                then it is calculated in this function.
-        s_label : str, optional
-                The key for niche states s in adata.obsm. If adata is `None`, 
-                then it is calculated in this function.
-        transformation : str, default: 'log1p'
-                If `log1p`, perform log1p on a copy of the data. Else, operate on the given adata.X.
-        batch_label : str, optional
-                If given, then add it as a covariate in the double machine learning model.
-        num_arch : int, default: 5
-                Number of archetypes in archetypal transformation.
-        delta : float, default: 0.1
-                Delta parameter in archetypal transformation.
-        maxiter : int, default: 200
-                Maximum iterations in archetypal transformation.
-        Kfold : int, default: 5
-                Number of folds in cross validation.
-        eps : float, default: 0
-                Epsilon parameter in archetypal transformation.
-        thres : float, default: 0.95
-                Thres2 in positivity index calculation.
-        positivity_filter : bool, default: False
-                If True, only return the spatial effect of cells satisfying positivity condition,
-                and return the indices of these cells.
-        cell_type_label : str, optional
-                If given, then add it as a covariate in the double machine learning model.
-        obsm_label : str, optional
-                If given, then add it as a covariate in the double machine learning model. 
-
-        Returns
-        -------
-        Union[tuple, tuple]
-                If positivity is `False`, return (spatial_effect, R2s, p_values, archetypes).
-                If positivity is `True`, return (positive_indices, spatial_effect, R2s, p_values, archetypes). 
-        """
-        
-        if adata is None:
-            data = AnnTorchDataset(self.adata_manager)
-            data = data[np.arange(data.get_data('X').shape[0])]
-            for key, value in data.items():
-                data[key] = torch.Tensor(value).to(next(self.module.base_encoder.parameters()).device)
-            outputs = self.module.inference(data,edge_index,eval_mode=True)
-        
-            batch_index = outputs["batch_index"]
-            latent_z = outputs["q_m"].detach().cpu().numpy()
-            latent_s = outputs["qgat_m"].detach().cpu().numpy()
-        
-            adata_tmp = self.adata_manager.adata.copy()
-            
-        else:
-            adata_tmp = adata.copy()
-            
-            latent_z = adata_tmp.obsm[z_label]
-            latent_s = adata_tmp.obsm[s_label]
-            
-        ## estimate generalized propensity score
-        if transformation == 'log1p':
-            sc.pp.normalize_total(adata_tmp)
-            sc.pp.log1p(adata_tmp)
-            
-        if batch_label is not None:
-            df = pd.get_dummies(adata_tmp.obs[batch_label]).values
-            latent_z = np.hstack((latent_z,df))
-            
-        if cell_type_label is not None:
-            df2 = pd.get_dummies(adata_tmp.obs[cell_type_label]).values
-            latent_z = np.hstack((latent_z,df2))
-            #df2_ = df2 / df2.sum(axis=0) 
-            
-        if obsm_label is not None:
-            df3 = np.asarray(adata_tmp.obsm[obsm_label])
-            latent_z = np.hstack((latent_z,df3))
-
-        if issparse(adata_tmp.X):
-            adata_tmp.X = adata_tmp.X.toarray()
-            
-        arc, S, varexpl = self.get_archetypes(latent_s,noc=num_arch,delta=delta,maxiter=maxiter)
-        
-        ## S is the continuous treatment variable
-        S = np.asarray(S.T)
-        
-        if positivity_filter:
-            sc.pp.neighbors(adata_tmp,use_rep=z_label)
-            sc.tl.leiden(adata_tmp,resolution=0.6)
-            df = pd.DataFrame(S.copy())
-            df = (df>0.5).astype(int)
-            df['cluster'] = adata_tmp.obs['leiden'].values.copy()
-            df = df.loc[df.sum(axis=1)>0]
-            df_ = pd.DataFrame(df.groupby('cluster').mean().max(axis=0))
-            
-            positive_indices = ((pd.DataFrame(S.copy(),index=adata_tmp.obs_names).loc[:,df_.values>=thres]>0.5).sum(axis=1) == 0)
-            adata_tmp = adata_tmp[positive_indices]
-            latent_z = latent_z[positive_indices]
-            latent_s = latent_s[positive_indices]
-            S = S[positive_indices]
-            S = S[:,df_.values.flatten()<thres]
-        
-        np.random.seed(42)
-        indices = np.arange(latent_z.shape[0])
-        np.random.shuffle(indices)
-        split_data = np.array_split(indices, Kfold)        
-        
-        
-        
-        if mode == 'individual':     
-            se_list = []
-            r2_zlist = []
-            r2_slist = []
-            r2_zpvlist = []
-            r2_spvlist = []
-            for i in range(S.shape[1]):
-                se = np.zeros((latent_z.shape[0],adata_tmp.shape[1]))
-                r2_z = np.zeros(adata_tmp.shape[1])
-                r2_s = np.zeros(adata_tmp.shape[1])
-                for ind in split_data:
-                    Si = S[ind,i]
-                    lr = LinearRegression()
-                    lr.fit(latent_z[ind],Si)
-                    lr2 = LinearRegression()
-                    lr2.fit(latent_z[ind],adata_tmp.X[ind])
-                    Si_ = Si - lr.predict(latent_z[ind])
-                    X_ = adata_tmp.X[ind] - lr2.predict(latent_z[ind])
-                    lr3 = LinearRegression()
-                    lr3.fit(latent_z[ind],X_ / (Si_[:,None]+eps),sample_weight = Si_ ** 2)
-                    se[ind] = lr3.predict(latent_z[ind]) * Si_[:,None]
-                    r2_z = r2_z + r2_score(adata_tmp.X[ind],lr2.predict(latent_z[ind]), multioutput='raw_values')
-                    r2_s = r2_s + r2_score(X_, lr3.predict(latent_z[ind]) * Si_[:,None], multioutput='raw_values')
-                
-            #if cell_type_label is not None:
-                
-            #    ct_means = pd.DataFrame(se)
-            #    ct_means[cell_type_label] = adata_tmp.obs[cell_type_label].values.copy()
-            #    ct_means = ct_means.groupby(cell_type_label).median()
-            #    #pd.DataFrame(df2_.T @ se, index = pd.get_dummies(adata_tmp.obs[cell_type_label]).columns.copy())
-            #    se = se - ct_means.loc[adata_tmp.obs[cell_type_label].values].values
-                
-                
-                se_list.append(se)
-                r2_zlist.append(r2_z/Kfold)
-                r2_slist.append(r2_s/Kfold)
-                r2_zpvlist.append(return_f_pv(adata_tmp.X[ind],r2_z/Kfold))
-                r2_spvlist.append(return_f_pv(latent_z[ind],r2_s/Kfold))
-            if positivity_filter:
-                return positive_indices, se_list, r2_zlist, r2_slist, r2_zpvlist, r2_spvlist, S
-            else:
-                return se_list, r2_zlist, r2_slist, r2_zpvlist, r2_spvlist, S
-        else:
-            se = np.zeros((latent_z.shape[0],adata_tmp.shape[1]))
-            r2_z = np.zeros(adata_tmp.shape[1])
-            r2_s = np.zeros(adata_tmp.shape[1])
-            for ind in split_data:
-                lr = LinearRegression()
-                lr.fit(latent_z[ind],S[ind])
-                lr2 = LinearRegression()
-                lr2.fit(latent_z[ind],adata_tmp.X[ind])
-                S_ = S[ind] - lr.predict(latent_z[ind])
-                X_ = adata_tmp.X[ind] - lr2.predict(latent_z[ind])
-                lr3 = LinearRegression()
-                design_matrix = (latent_z[ind][:,:,None] * S_[:,None,:]).reshape(latent_z[ind].shape[0],latent_z.shape[1] * S_.shape[1])
-                design_matrix = np.hstack((design_matrix,S_))
-                lr3.fit(design_matrix,X_)
-                se[ind] = lr3.predict(design_matrix)
-                r2_z = r2_z + r2_score(adata_tmp.X[ind],lr2.predict(latent_z[ind]), multioutput='raw_values')
-                r2_s = r2_s + r2_score(X_, lr3.predict(design_matrix), multioutput='raw_values')
-            if positivity_filter:
-                return positive_indices, se, r2_z/Kfold, r2_s/Kfold, return_f_pv(adata_tmp.X[ind],r2_z/Kfold), return_f_pv(adata_tmp.X[ind],r2_s/Kfold), S
-            else:
-                return se, r2_z/Kfold, r2_s/Kfold, return_f_pv(adata_tmp.X[ind],r2_z/Kfold), return_f_pv(adata_tmp.X[ind],r2_s/Kfold), S
-                
     #------------------------
     # Main Training Function
     #------------------------
@@ -1175,9 +736,9 @@ class NicheEnergy(BaseModelClass):
 
         return train_loss, val_loss
 
-#--------------------------------------------
-# Helper Methods: _train, _eval, return_f_pv
-#--------------------------------------------
+#------------------------------
+# Helper Methods: _train, _eval
+#------------------------------
 
 def _subset_edge_index(edge_index, node_idx):
     """
@@ -1409,19 +970,3 @@ def _eval(model, data, edge_index, mask, val_loader, weight):
         )
 
     return lossrecorder.loss.detach().cpu()
-
-def return_f_pv(X,Rsq):
-    """
-    Helper function for calculating p values of spatial effects.
-    """
-    N = X.shape[0]
-    K = X.shape[1] + 1
-    fstat = (Rsq/(1-Rsq))*((N-K-1)/K)
-
-    df_model = X.shape[1]
-    df_residuals = X.shape[0] - X.shape[1] + 1
-    p_values = f.sf(fstat, df_model, df_residuals)
-    
-    rej, adj_p = fdrcorrection(p_values)
-    return adj_p
-        
