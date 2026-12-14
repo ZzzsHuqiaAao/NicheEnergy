@@ -290,6 +290,7 @@ class NicheEnergy(BaseModelClass):
         adata_manager.register_fields(adata, **kwargs)
         cls.register_manager(adata_manager)
 
+    @staticmethod
     def extract_edge_index(
         adata: AnnData,
         batch_key: Optional[str] = None,
@@ -351,13 +352,15 @@ class NicheEnergy(BaseModelClass):
 
         if batch_key is not None:
             j = 0
-            for i in adata.obs[batch_key].unique():
-                adata_tmp = adata[adata.obs[batch_key]==i].copy()
+            batch_values = adata.obs[batch_key]
+            for i in batch_values.unique():
+                batch_mask = (batch_values == i).to_numpy()
+                adata_tmp = adata[batch_mask].copy()
+                label = torch.where(torch.as_tensor(batch_mask))[0]
                 if method == 'knn':
                     A = kneighbors_graph(adata_tmp.obsm[spatial_key],n_neighbors = n_neighbors)
                     edge_index_tmp, edge_weight = from_scipy_sparse_matrix(A)
                     edge_index_tmp = orient_knn_edges(edge_index_tmp)
-                    label = torch.arange(adata.shape[0])[adata.obs_names.isin(adata_tmp.obs_names)]
                     edge_index_tmp = label[edge_index_tmp]
                     if j == 0:
                         edge_index = edge_index_tmp
@@ -370,11 +373,10 @@ class NicheEnergy(BaseModelClass):
                     triangles = tri.simplices
                     edges = set()
                     for triangle in triangles:
-                        for i in range(3):
-                            edge = tuple(sorted((triangle[i], triangle[(i + 1) % 3])))
+                        for k_idx in range(3):
+                            edge = tuple(sorted((triangle[k_idx], triangle[(k_idx + 1) % 3])))
                             edges.add(edge)
-                    edge_index_tmp = torch.tensor(list(edges)).t().contiguous()
-                    label = torch.arange(adata.shape[0])[adata.obs_names.isin(adata_tmp.obs_names)]
+                    edge_index_tmp = torch.tensor(list(edges), dtype=torch.long).t().contiguous()
                     edge_index_tmp = label[edge_index_tmp]
                     if j == 0:
                         edge_index = edge_index_tmp
@@ -398,6 +400,7 @@ class NicheEnergy(BaseModelClass):
 
         return edge_index
 
+    @staticmethod
     def extract_edge_index_and_distance(
         adata: AnnData,
         batch_key: Optional[str] = None,
@@ -455,11 +458,12 @@ class NicheEnergy(BaseModelClass):
                 AnnData object with equivalent structure to initial AnnData. If `None`,
                 defaults to the AnnData object used to initialize the model.
         indices : Sequence[int], optional
-                Indices of cells in adata to use. If `None`, all cells are used.
+                Indices of cells in `adata` to return after full-graph spatial inference.
+                If `None`, all cells are returned.
         give_mean : bool, default: True
                 Give mean of distribution or sample from it.
         batch_size : int, optional
-                Mini-batch size for data loading into model. Defaults to full batch training.
+                Must be `None`. Spatial cross-attention operates across the full spatial graph.
         representation_kind : str, default: "all"
                 "intrinsic" returns intrinsic states z; "interaction" returns niche
                 states s; "all" returns their concatenation.
@@ -467,20 +471,34 @@ class NicheEnergy(BaseModelClass):
         Returns
         -------
         np.ndarray
-                A numpy array with shape `(n_cells, n_latent)`.
+                A numpy array with shape `(n_cells, n_latent)` (or `(len(indices), n_latent)`).
         """
         available_representation_kinds = ["intrinsic", "interaction","output","all"]
         assert representation_kind in available_representation_kinds, (
             f"representation_kind = {representation_kind} is not one of"
             f" {available_representation_kinds}"
         )
+        if batch_size is not None:
+            raise ValueError(
+                "batch_size is not supported for full-graph spatial inference; "
+                "leave batch_size=None."
+            )
 
-        data = AnnTorchDataset(self.adata_manager)
-        data = data[np.arange(data.get_data('X').shape[0])]
+        adata = self._validate_anndata(adata)
+        adata_manager = self.get_anndata_manager(adata, required=True)
+        n_obs = adata.n_obs
+        edge_tensor = edge_index[0] if isinstance(edge_index, tuple) else edge_index
+        if edge_tensor.numel() > 0 and (int(edge_tensor.min()) < 0 or int(edge_tensor.max()) >= n_obs):
+            raise ValueError(
+                f"edge_index contains node indices outside [0, {n_obs - 1}] for adata with n_obs={n_obs}."
+            )
+
+        data = AnnTorchDataset(adata_manager)
+        data = data[np.arange(n_obs)]
+        device = next(self.module.base_encoder.parameters()).device
         for key, value in data.items():
-            data[key] = torch.Tensor(value).to(next(self.module.base_encoder.parameters()).device)
+            data[key] = torch.Tensor(value).to(device)
         outputs = self.module.inference(data,edge_index,eval_mode=True)
-        latent = []
         if representation_kind == "intrinsic":
             latent_m = outputs["q_m"]
             latent_sample = outputs["z"]
@@ -497,8 +515,10 @@ class NicheEnergy(BaseModelClass):
         if give_mean:
             latent_sample = latent_m
 
-        latent += [latent_sample.detach().cpu()]
-        return torch.cat(latent).numpy()
+        out = latent_sample.detach().cpu().numpy()
+        if indices is not None:
+            out = out[indices]
+        return out
     
 
     @torch.no_grad()
