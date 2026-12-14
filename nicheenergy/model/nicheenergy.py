@@ -313,19 +313,17 @@ class NicheEnergy(BaseModelClass):
                 Key in `adata.obsm` for spatial location.
         method : str, default: 'knn'
                 Method for establishing the graph proximity relationship between
-                cells. Two available methods are: knn and Delouney. Knn is used as default
+                cells. Two available methods are: knn and Delaunay. Knn is used as default
                 due to its flexible neighbor number selection.
         n_neighbors : int, default: 40
                 The number of n_neighbors of knn graph. Not used if the graph
-                is based on Delouney triangularization.
+                is based on Delaunay triangulation.
         knn_edge_orientation : str, default: 'legacy_focal_to_neighbor'
-                Direction used when converting the scikit-learn KNN adjacency
-                matrix to PyG ``edge_index``. ``'neighbor_to_focal'`` exports
-                ``[selected neighbour, focal cell]``, matching DACA's
-                sender/receiver convention. ``'legacy_focal_to_neighbor'``
-                preserves the historical untransposed conversion used by the
-                frozen benchmark checkpoints. The legacy default is retained
-                while the direction-corrected benchmark is evaluated.
+                Edge-direction convention when converting the scikit-learn KNN
+                adjacency matrix to PyG ``edge_index``.
+                ``'legacy_focal_to_neighbor'`` exports ``[focal cell, selected neighbor]``
+                directly from ``kneighbors_graph``; ``'neighbor_to_focal'`` flips
+                the row order to ``[selected neighbor, focal cell]``.
 
         Returns
         -------
@@ -417,11 +415,6 @@ class NicheEnergy(BaseModelClass):
             Graph connectivity in PyG format.
         edge_distance : torch.Tensor
             Euclidean distance for each edge in edge_index.
-
-        Notes
-        -----
-        Use ``knn_edge_orientation='neighbor_to_focal'`` for DACA-consistent
-        KNN aggregation. The legacy default reproduces frozen checkpoints.
         """
         edge_index = NicheEnergy.extract_edge_index(
             adata=adata,

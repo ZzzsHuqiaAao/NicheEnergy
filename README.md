@@ -33,7 +33,7 @@ For detailed usage, follow our tutorial:
 Data and preparation:
 
 - [Original human MERFISH MTG data](https://drive.google.com/drive/folders/1jeAZge-0wJ1gkHEKC4P6PIalumn2A68p?usp=sharing)
-- [MTG input preparation](https://github.com/ZzzsHuqiaAao/NicheEnergy_reproducibility/blob/main/benchmarking/MTG.ipynb) (`input.h5ad` and `obs.csv.gz`)
+- [MTG input preparation](https://github.com/ZzzsHuqiaAao/NicheEnergy_reproducibility/blob/main/benchmarking/nicheenergy_baseline_mtg.ipynb) (`input.h5ad` and `obs.csv.gz`)
 
 ## Contact
 

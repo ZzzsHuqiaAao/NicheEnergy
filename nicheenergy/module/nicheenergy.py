@@ -156,9 +156,7 @@ class DistanceAwareSpatialCrossAttention(nn.Module):
         alpha = pyg_softmax(scores, receiver)  # (E, H)
         # apply_dropout controls the attention dropout explicitly, with no global side effect:
         #   None  -> honour the module's train/eval state (default behaviour, nn.Dropout is a no-op in eval);
-        #   False -> force deterministic (skip attention dropout even in train mode) -- used by the
-        #            Dirichlet energy branch so the only difference between compared arms is the gradient
-        #            block, never a different dropout mask;
+        #   False -> force deterministic (skip attention dropout even in train mode);
         #   True  -> force dropout on.
         if apply_dropout is not False:
             alpha = self.attn_dropout(alpha)
@@ -382,7 +380,7 @@ class NicheEnergyModule(nn.Module):
         self.dirichlet_dist_beta = dirichlet_dist_beta
         self.dirichlet_sim_kernel = dirichlet_sim_kernel
         self.dirichlet_detach_z = dirichlet_detach_z
-        # Backward-compatible aliases for historical notebooks.
+        # Parameter aliases.
         self.smoothness_weight = self.dirichlet_weight
         self.smoothness_on = self.dirichlet_on
         self.smoothness_mode = self.dirichlet_mode
@@ -766,10 +764,7 @@ class NicheEnergyModule(nn.Module):
             if self.continuous_log_scale is None:
                 px_scale = None
             else:
-                # A per-feature scale is sufficient for the first robust
-                # likelihood ablation and adds only n_input parameters. Clamp
-                # solely as a numerical safeguard; the proper NLL contains the
-                # log-scale term and therefore penalizes variance inflation.
+                # Per-feature scale parameter clamped for numerical stability.
                 px_scale = torch.exp(self.continuous_log_scale).clamp(
                     min=1e-4,
                     max=1e4,
@@ -899,9 +894,7 @@ class NicheEnergyModule(nn.Module):
             )
 
         elif dis_to_use == "normal":
-            # Historical behavior retained exactly for reproducibility. This
-            # is proportional to a fixed-variance Gaussian NLL, but omits its
-            # constant and 1/2 factor.
+            # Summed squared reconstruction error across features.
             recon_loss = F.mse_loss(
                 px_rate,
                 x,
@@ -1191,7 +1184,7 @@ class NicheEnergyModule(nn.Module):
 
     def _sim_kernel(self, x: torch.Tensor, y: torch.Tensor, eps: float = 1e-8):
         """Edge intrinsic-similarity kernel for the Dirichlet weight.
-        half_cos: 0.5(1+cos) in [0,1] (default, historical) -> orthogonal z gives 0.5.
+        half_cos: 0.5(1+cos) in [0,1] (default) -> orthogonal z gives 0.5.
         relu:     max(0, cos) -> vanishes for orthogonal/anti-aligned z (true boundary insulation).
         exp:      exp((cos-1)/tau), tau=0.5 -> smooth sharpening toward the same limit."""
         xn = F.normalize(x, p=2, dim=1, eps=eps)
@@ -1347,11 +1340,8 @@ class NicheEnergyModule(nn.Module):
         z = inference_outputs["z"]
         s = inference_outputs["z_gat"].detach()
 
-        # The historical RBF-MMD implementation is quadratic in the number of
-        # cells.  Existing runs are unchanged because the cap is opt-in.  New
-        # large, full-graph analyses may set ``module.mmd_max_samples`` to use
-        # a seeded Monte-Carlo estimate of the same objective while retaining
-        # full-data reconstruction and graph/Dirichlet losses.
+        # Optional subsampling cap for large full-graph datasets when
+        # ``module.mmd_max_samples`` is set explicitly.
         max_samples = getattr(self, "mmd_max_samples", None)
         if max_samples is not None:
             max_samples = int(max_samples)
