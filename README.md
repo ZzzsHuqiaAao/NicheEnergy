@@ -2,7 +2,7 @@
 
 NicheEnergy is a disentanglement-based self-supervised framework for identifying spatial niches. It learns intrinsic and niche states within a variational autoencoder using disentangled representation learning and state-modulated Dirichlet energy. NicheEnergy provides label-free niche identification across tissues and modalities and is implemented with scvi-tools and PyTorch.
 
-![NicheEnergy overview](https://raw.githubusercontent.com/ZzzsHuqiaAao/NicheEnergy/main/fig1_github.svg)
+![NicheEnergy overview](https://raw.githubusercontent.com/ZzzsHuqiaAao/NicheEnergy/main/fig1_github.png)
 
 ## System requirements
 ### OS requirements
