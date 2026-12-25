@@ -29,6 +29,14 @@ python -m pip install .
 
 The package uses scvi-tools 0.20.3 and PyTorch Lightning 1.9.5. The pinned validation environment is listed in `config.txt`.
 
+## MERFISH tutorial dependencies
+
+The tutorial uses `umap-learn` for the embeddings and `matplotlib` for plotting. To match the versions in `config.txt`, run the following command in the NicheEnergy environment.
+
+```bash
+python -m pip install umap-learn==0.5.12 matplotlib==3.10.9
+```
+
 ## Notebook kernel (optional)
 
 ```bash

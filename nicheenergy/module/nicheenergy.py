@@ -209,10 +209,9 @@ class DistanceAwareSpatialCrossAttention(nn.Module):
 def mixture_nb_loss(x, beta, alpha, pi, theta, eps: float = 1e-8):
     """Two-component (background/foreground) mixture negative-binomial NLL.
 
-    Adapted from the protein likelihood of scProca/scMuMA. The background
-    component is ``NB(mu_bg=beta, theta)`` and the foreground component is
-    ``NB(mu_fg=alpha*beta, theta)`` with ``alpha>1``; ``sigmoid(pi)`` is the
-    background mixing weight. Returns the per-cell NLL summed over features.
+    The background component is ``NB(mu_bg=beta, theta)`` and the foreground
+    component is ``NB(mu_fg=alpha*beta, theta)`` with ``alpha>1``. The background
+    mixing weight is ``sigmoid(pi)``. Returns the per-cell NLL summed over features.
     """
     mu_1 = beta
     mu_2 = beta * alpha
@@ -529,8 +528,8 @@ class NicheEnergyModule(nn.Module):
 
         # --------------------------------------------------
         # Mixture-NB protein decoder (background / foreground), for
-        # dis_to_use in {"mixture_nb", "mnb"}. Following scProca/scMuMA:
-        # background mean beta, foreground mean alpha*beta (alpha>1), shared
+        # dis_to_use in {"mixture_nb", "mnb"}.
+        # Background mean beta, foreground mean alpha*beta (alpha>1), shared
         # per-protein dispersion theta, and a per-cell mixing logit pi.
         # --------------------------------------------------
         if self.dis_to_use in ("mixture_nb", "mnb"):
@@ -945,7 +944,7 @@ class NicheEnergyModule(nn.Module):
         """
         Select intrinsic z representation for batch adversarial training.
 
-        adv_on="sample": use sampled z, consistent with scMuMA.
+        adv_on="sample": use a posterior sample of z.
         adv_on="mean": use posterior mean q_m.
         """
         if self.adv_on == "sample":
